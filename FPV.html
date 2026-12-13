@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<title>Real World FPV</title>
+<script>window.CESIUM_BASE_URL="https://cdn.jsdelivr.net/npm/cesium@1.132.0/Build/Cesium/";</script>
+<script src="https://cdn.jsdelivr.net/npm/cesium@1.132.0/Build/Cesium/Cesium.js"></script>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/cesium@1.132.0/Build/Cesium/Widgets/widgets.css">
+<style>
+html,body,#world{margin:0;height:100%;width:100%;overflow:hidden;background:#000;color:#fff;font:14px system-ui,sans-serif}
+.panel{position:fixed;inset:0;overflow:auto;background:#10151bee;z-index:10;padding:20px}
+.box{max-width:560px;margin:auto}
+label{display:block;margin:10px 0 3px}
+input,select,button{font:inherit;padding:8px;border-radius:6px;border:1px solid #456;background:#1b242e;color:#fff;box-sizing:border-box}
+input:not([type=range]):not([type=checkbox]),select{width:100%}
+button{cursor:pointer;margin:12px 8px 0 0}
+button.go{background:#e8590c;border-color:#e8590c}
+#osd{position:fixed;inset:0;pointer-events:none;z-index:5;font:600 18px ui-monospace,monospace;text-shadow:0 0 3px #000}
+#osd div{position:absolute;white-space:pre}
+#tl{top:12px;left:14px}#tr{top:12px;right:14px;text-align:right}
+#mid{top:50%;left:50%;transform:translate(-50%,-50%)}
+#msg{top:28%;width:100%;text-align:center;color:#ffd43b}
+#bars{font-family:ui-monospace,monospace;white-space:pre;margin-top:8px}
+.stick{position:fixed;bottom:calc(48px + env(safe-area-inset-bottom));width:150px;height:150px;border:2px solid #fff8;border-radius:50%;background:#0004;z-index:6;touch-action:none;user-select:none;-webkit-user-select:none}
+.stick i{position:absolute;left:50%;top:50%;width:46px;height:46px;margin:-23px;border-radius:50%;background:#fffa;pointer-events:none}
+#left{left:16px}#right{right:16px}
+#btns{position:fixed;top:100px;width:100%;text-align:center;z-index:6}
+#btns button{margin:3px;touch-action:manipulation}
+.hide{display:none!important}
+</style>
+</head>
+<body>
+<div id="world"></div>
+<div id="osd" class="hide"><div id="tl"></div><div id="tr"></div><div id="mid">-+-</div><div id="msg"></div></div>
+
+<div id="touch" class="hide">
+<div id="btns"><button id="bArm">Arm</button><button id="bMode">Mode</button><button id="bReset">Reset</button><button id="bMenu">Menu</button></div>
+<div id="left" class="stick"><i></i></div><div id="right" class="stick"><i></i></div>
+</div>
+
+<div id="menu" class="panel"><div class="box">
+<h2>Real World FPV</h2>
+<label>Map source</label>
+<select id="src">
+ <option value="practice">Practice field (no account needed)</option>
+ <option value="ion">Real world: Cesium ion token (free tier)</option>
+ <option value="google">Real world: Google Map Tiles API key</option>
+</select>
+<div id="keyRow"><label>Token / key (saved only in this browser)</label><input id="key" type="password" autocomplete="off"></div>
+<label>Preset location</label>
+<select id="preset">
+ <option value="36.3433,-80.4737">Pilot Mountain, NC</option>
+ <option value="35.9602,-75.6329">Jockey's Ridge dunes, NC</option>
+ <option value="35.2271,-80.8431">Uptown Charlotte, NC</option>
+ <option value="35.4393,-82.2465">Chimney Rock, NC</option>
+ <option value="40.7580,-73.9855">Times Square, NY</option>
+ <option value="37.8199,-122.4783">Golden Gate Bridge, CA</option>
+</select>
+<label>Or any spot: latitude, longitude (paste from Google Maps)</label><input id="ll">
+<label>Camera tilt: <span id="tiltV"></span>°</label><input id="tilt" type="range" min="0" max="50" value="20">
+<label>Field of view: <span id="fovV"></span>°</label><input id="fov" type="range" min="80" max="140" value="115">
+<label>Max rotation rate: <span id="rateV"></span>°/s</label><input id="rate" type="range" min="200" max="1000" step="10" value="600">
+<label><input id="spring" type="checkbox"> Gamepad with spring-centered throttle (Xbox / PlayStation)</label>
+<button class="go" id="start">Fly</button><button id="cal">Set up controller</button>
+<p>Keyboard: W/S throttle, A/D yaw, arrows pitch and roll.<br>
+Enter arm/disarm, M angle/acro, R reset, Esc menu.</p>
+<div id="bars"></div>
+<p id="err" style="color:#ff8787"></p>
+</div></div>
+
+<script id="physics">
+const G=9.81, TWR=5, D2R=Math.PI/180;
+function qMul(a,b){return [
+ a[0]*b[0]-a[1]*b[1]-a[2]*b[2]-a[3]*b[3],
+ a[0]*b[1]+a[1]*b[0]+a[2]*b[3]-a[3]*b[2],
+ a[0]*b[2]-a[1]*b[3]+a[2]*b[0]+a[3]*b[1],
+ a[0]*b[3]+a[1]*b[2]-a[2]*b[1]+a[3]*b[0]];}
+function rot(q,v){const r=qMul(qMul(q,[0,...v]),[q[0],-q[1],-q[2],-q[3]]);return [r[1],r[2],r[3]];}
+// Frames: world is east, north, up. Body is right, forward, up.
+function newDrone(){return {p:[0,0,0.15],v:[0,0,0],q:[1,0,0,0],armed:false,t:0};}
+// Actual-rates style curve: soft in the middle, full rate at the ends.
+function curve(x,max){const c=Math.min(200,max);return Math.sign(x)*(Math.abs(x)*c+(max-c)*Math.pow(Math.abs(x),3))*D2R;}
+function step(d,c,dt,angle,maxRate){
+ if(!d.armed&&!d.fall)return;
+ if(!d.armed)c={roll:0,pitch:0,yaw:0,throttle:0},angle=false;
+ let wx,wy,wz=-curve(c.yaw,maxRate);
+ if(angle){
+  const r=rot(d.q,[1,0,0]),f=rot(d.q,[0,1,0]),u=rot(d.q,[0,0,1]);
+  const pitch=Math.asin(Math.max(-1,Math.min(1,f[2]))), roll=Math.atan2(-r[2],u[2]);
+  wx=8*(-c.pitch*50*D2R-pitch); wy=8*(c.roll*50*D2R-roll);
+ }else{wx=-curve(c.pitch,maxRate); wy=curve(c.roll,maxRate);}
+ const w=Math.hypot(wx,wy,wz);
+ if(w>1e-9){const s=Math.sin(w*dt/2)/w;d.q=qMul(d.q,[Math.cos(w*dt/2),wx*s,wy*s,wz*s]);
+  const n=Math.hypot(...d.q);d.q=d.q.map(x=>x/n);}
+ const u=rot(d.q,[0,0,1]), speed=Math.hypot(...d.v), thrust=c.throttle*TWR*G;
+ for(let i=0;i<3;i++){
+  const a=u[i]*thrust-(i===2?G:0)-d.v[i]*(0.1+0.025*speed);
+  d.v[i]+=a*dt; d.p[i]+=d.v[i]*dt;
+ }
+ d.t+=dt;
+}
+</script>
+
+<script>
+const $=id=>document.getElementById(id);
+const load=(k,d)=>{try{return JSON.parse(localStorage.getItem('fpv_'+k))??d}catch(e){return d}};
+const save=(k,v)=>{try{localStorage.setItem('fpv_'+k,JSON.stringify(v))}catch(e){}};
+let map=load('map',{roll:[0,1],pitch:[1,-1],yaw:[2,1],throttle:[3,-1],armBtn:0});
+let viewer,frame,drone=newDrone(),flying=false,angle=true,ground=0,agl=0,real=false,keys={},kbThr=0,prevBtns=[],note='',tick=0,calibrating=false,tileset,lastTime=0,throttleNow=0;
+
+for(const id of ['src','preset','tilt','fov','rate']){$(id).value=load(id,$(id).value);}
+$('spring').checked=load('spring',false); $('ll').value=load('ll','');
+function refresh(){
+ for(const id of ['tilt','fov','rate'])$(id+'V').textContent=$(id).value;
+ $('keyRow').classList.toggle('hide',$('src').value==='practice');
+ $('key').value=load('key_'+$('src').value,'');
+}
+refresh();
+$('src').onchange=refresh;
+for(const id of ['tilt','fov','rate'])$(id).oninput=()=>$(id+'V').textContent=$(id).value;
+
+const pad=()=>[...(navigator.getGamepads?navigator.getGamepads():[])].find(Boolean);
+function controls(dt){
+ const p=pad(), k=c=>keys[c]?1:0;
+ kbThr=Math.max(0,Math.min(1,kbThr+(k('KeyW')-k('KeyS'))*dt*0.6));
+ const c={roll:(k('ArrowRight')-k('ArrowLeft'))*0.6,pitch:(k('ArrowUp')-k('ArrowDown'))*0.6,yaw:(k('KeyD')-k('KeyA'))*0.5,throttle:kbThr};
+ for(const n of ['roll','pitch','yaw'])if(thumb[n])c[n]=thumb[n];
+ if(p){
+  const ax=n=>{const [i,s]=map[n];const v=(p.axes[i]||0)*s;return Math.abs(v)<0.04?0:v;};
+  for(const n of ['roll','pitch','yaw'])if(ax(n))c[n]=ax(n);
+  if(!(k('KeyW')||k('KeyS')||kbThr>0)){
+   const [i,s]=map.throttle, raw=(p.axes[i]||0)*s;
+   c.throttle=$('spring').checked?Math.max(0,raw):Math.max(0,Math.min(1,(raw+1)/2));
+  }
+  p.buttons.forEach((b,i)=>{if(b.pressed&&!prevBtns[i]&&flying){if(i===map.armBtn)arm();if(i===3)reset();if(i===2)angle=!angle;}prevBtns[i]=b.pressed;});
+ }
+ return c;
+}
+function arm(){
+ if(drone.armed){drone.armed=false;drone.fall=true;return;}
+ if(throttleNow>0.08){note='Lower throttle to arm';return;}
+ drone.armed=true;drone.fall=false;note='';
+}
+function reset(){drone=newDrone();kbThr=0;knob($('left'),0,-1);note=isTouch?'Tap Arm':'Press Enter to arm';}
+
+onkeydown=e=>{
+ if(!flying)return;
+ keys[e.code]=true;
+ if(e.code.startsWith('Arrow'))e.preventDefault();
+ if(e.repeat)return;
+ if(e.code==='Enter'){e.preventDefault();arm();}
+ if(e.code==='KeyR')reset();
+ if(e.code==='KeyM')angle=!angle;
+ if(e.code==='Escape')openMenu();
+};
+onkeyup=e=>{keys[e.code]=false;};
+onblur=()=>{keys={};};
+
+const isTouch=matchMedia('(pointer:coarse)').matches, thumb={yaw:0,pitch:0,roll:0};
+function openMenu(){flying=false;drone.armed=false;keys={};$('menu').classList.remove('hide');$('osd').classList.add('hide');$('touch').classList.add('hide');}
+function knob(el,x,y){el.firstElementChild.style.transform=`translate(${x*52}px,${-y*52}px)`;}
+function stick(el,move,release){
+ let id=null;
+ const at=e=>{const b=el.getBoundingClientRect(), c=v=>Math.max(-1,Math.min(1,v));
+  move(c((e.clientX-b.left-b.width/2)/52),c((b.top+b.height/2-e.clientY)/52));};
+ el.onpointerdown=e=>{e.preventDefault();id=e.pointerId;el.setPointerCapture(id);at(e);};
+ el.onpointermove=e=>{if(e.pointerId===id)at(e);};
+ el.onpointerup=el.onpointercancel=e=>{if(e.pointerId===id){id=null;release();}};
+}
+// Left stick: throttle stays where you leave it, yaw springs back.
+stick($('left'),(x,y)=>{thumb.yaw=x*0.6;kbThr=(y+1)/2;knob($('left'),x,y);},()=>{thumb.yaw=0;knob($('left'),0,kbThr*2-1);});
+stick($('right'),(x,y)=>{thumb.roll=x*0.7;thumb.pitch=y*0.7;knob($('right'),x,y);},()=>{thumb.roll=thumb.pitch=0;knob($('right'),0,0);});
+$('bArm').onclick=arm;$('bReset').onclick=reset;$('bMode').onclick=()=>angle=!angle;$('bMenu').onclick=openMenu;
+
+async function calibrate(){
+ if(calibrating)return; calibrating=true;
+ const say=t=>$('bars').textContent=t, wait=ms=>new Promise(r=>setTimeout(r,ms));
+ if(!pad()){say('No controller found. Plug it in, press a button, then try again.');calibrating=false;return;}
+ const used=[];
+ for(const [name,text] of [['throttle','Push THROTTLE fully up'],['yaw','Push YAW fully right'],['pitch','Push PITCH fully forward'],['roll','Push ROLL fully right']]){
+  say('Center the sticks (throttle down)...');await wait(2000);
+  const base=[...pad().axes];say(text+' and hold...');
+  let best=null,bd=0.4;
+  for(let t=0;t<60;t++){await wait(80);pad().axes.forEach((v,i)=>{const d=v-base[i];if(!used.includes(i)&&Math.abs(d)>Math.abs(bd)){bd=d;best=i;}});}
+  if(best===null){say('No movement seen for '+name+'. Try again.');calibrating=false;return;}
+  map[name]=[best,Math.sign(bd)];used.push(best);
+ }
+ say('Now flip your ARM switch or press your arm button (5 seconds)...');
+ const before=pad().buttons.map(b=>b.pressed);
+ for(let t=0;t<60;t++){await wait(80);const i=pad().buttons.findIndex((b,j)=>b.pressed!==before[j]);if(i>=0){map.armBtn=i;break;}}
+ save('map',map);say('Controller saved.');calibrating=false;
+}
+$('cal').onclick=calibrate;
+
+function toWorld(p){return Cesium.Matrix4.multiplyByPoint(frame,new Cesium.Cartesian3(p[0],p[1],p[2]),new Cesium.Cartesian3());}
+function toDir(v){return Cesium.Cartesian3.normalize(Cesium.Matrix4.multiplyByPointAsVector(frame,new Cesium.Cartesian3(...v),new Cesium.Cartesian3()),new Cesium.Cartesian3());}
+function rayDist(from,dir){
+ const o=toWorld(from), hit=viewer.scene.pickFromRay(new Cesium.Ray(o,toDir(dir)),[]);
+ return hit&&hit.position?Cesium.Cartesian3.distance(o,hit.position):Infinity;
+}
+function touch(prevZ){
+ drone.armed=false;drone.fall=false;drone.p[2]=prevZ;note='CRASH. Reset to try again';
+}
+function collide(prev){
+ const move=drone.p.map((x,i)=>x-prev[i]), len=Math.hypot(...move);
+ if(!real){
+  if(drone.p[2]<0.15){
+   if(drone.v[2]<-4||rot(drone.q,[0,0,1])[2]<0.8){drone.armed=false;drone.fall=false;note='CRASH. Reset to try again';}
+   else drone.v=[0,0,0];
+   drone.p[2]=0.15;
+  }
+  agl=drone.p[2];return;
+ }
+ if(len>0.001&&rayDist(prev,move.map(x=>x/len))<len+0.25){
+  const speed=Math.hypot(...drone.v);
+  if(speed<4&&rot(drone.q,[0,0,1])[2]>0.8){drone.p=[...prev];drone.v=[0,0,0];}
+  else{drone.p=[...prev];touch(prev[2]);}
+ }
+ if(++tick%6===0){const d=rayDist(drone.p,[0,0,-1]);if(isFinite(d))agl=d;}
+}
+
+function loop(now){
+ requestAnimationFrame(loop);
+ const dt=Math.min(0.05,(now-lastTime)/1000||0);lastTime=now;
+ if(!flying||!viewer)return;
+ const c=controls(dt);throttleNow=c.throttle;
+ const prev=[...drone.p];
+ const n=Math.ceil(dt/0.004)||1;
+ for(let i=0;i<n;i++)step(drone,c,dt/n,angle,+$('rate').value);
+ if(drone.armed||drone.fall)collide(prev);
+ const t=+$('tilt').value*D2R;
+ viewer.camera.setView({destination:toWorld(drone.p),orientation:{direction:toDir(rot(drone.q,[0,Math.cos(t),Math.sin(t)])),up:toDir(rot(drone.q,[0,-Math.sin(t),Math.cos(t)]))}});
+ const s=Math.floor(drone.t);
+ $('tl').textContent=(drone.armed?'ARMED':'DISARMED')+'\n'+(angle?'ANGLE':'ACRO')+'\n'+Math.floor(s/60)+':'+String(s%60).padStart(2,'0');
+ $('tr').textContent=(Math.hypot(...drone.v)*2.237).toFixed(0)+' mph\n'+(agl*3.281).toFixed(0)+' ft AGL\nTHR '+(c.throttle*100).toFixed(0)+'%';
+ $('msg').textContent=note;
+}
+
+// Turn any thrown value into readable text.
+function describe(e){
+ if(typeof e==='string')return e;
+ const parts=[e&&e.message,e&&e.statusCode&&'HTTP '+e.statusCode,e&&e.response&&(typeof e.response==='string'?e.response:JSON.stringify(e.response))].filter(Boolean);
+ if(parts.length)return parts.join(' | ').slice(0,600);
+ try{return JSON.stringify(e).slice(0,600)}catch(x){return String(e)}
+}
+function report(e){const t='Error: '+describe(e);$('err').textContent=t;if(flying)note=t;}
+addEventListener('error',e=>report(e.error||e.message||'A script failed to load'));
+addEventListener('unhandledrejection',e=>report(e.reason));
+async function start(){
+ $('err').textContent='';
+ const src=$('src').value, key=$('key').value.trim();
+ const text=$('ll').value.trim()||$('preset').value;
+ const [lat,lon]=text.split(',').map(Number);
+ if(!isFinite(lat)||!isFinite(lon)||Math.abs(lat)>90||Math.abs(lon)>180){$('err').textContent='Location should look like 36.3433, -80.4737';return;}
+ if(src!=='practice'&&!key){$('err').textContent='Paste your token or key first.';return;}
+ for(const id of ['src','preset','tilt','fov','rate'])save(id,$(id).value);
+ save('spring',$('spring').checked);save('ll',$('ll').value);if(key)save('key_'+src,key);
+ $('start').disabled=true;$('start').textContent='Loading...';
+ try{
+  if(viewer){viewer.destroy();viewer=null;}
+  real=src!=='practice';
+  if(src==='ion')Cesium.Ion.defaultAccessToken=key;
+  viewer=new Cesium.Viewer('world',{globe:real?false:new Cesium.Globe(),baseLayer:false,animation:false,timeline:false,geocoder:false,homeButton:false,sceneModePicker:false,baseLayerPicker:false,navigationHelpButton:false,fullscreenButton:false,infoBox:false,selectionIndicator:false});
+  viewer.scene.screenSpaceCameraController.enableInputs=false;
+  viewer.scene.renderError.addEventListener((scene,e)=>report(e));
+  viewer.camera.frustum.near=0.1;
+  viewer.camera.frustum.fov=+$('fov').value*D2R;
+  ground=0;
+  if(real){
+   const opts={onlyUsingWithGoogleGeocoder:true};if(src==='google')opts.key=key;
+   tileset=await Cesium.createGooglePhotorealistic3DTileset(opts);
+   tileset.maximumScreenSpaceError=12;
+   viewer.scene.primitives.add(tileset);
+   const c=Cesium.Cartographic.fromDegrees(lon,lat);
+   viewer.camera.setView({destination:Cesium.Cartesian3.fromDegrees(lon,lat,2500),orientation:{pitch:-Math.PI/2}});
+   const [r]=await viewer.scene.sampleHeightMostDetailed([c]);
+   if(!r||!isFinite(r.height))throw new Error('Could not find the ground there. Check the location and try again.');
+   ground=r.height;
+  }else{
+   viewer.scene.globe.baseColor=Cesium.Color.fromCssColorString('#3d6b35');
+  }
+  frame=Cesium.Transforms.eastNorthUpToFixedFrame(Cesium.Cartesian3.fromDegrees(lon,lat,ground));
+  if(!real){
+   // Gates and pylons for practice (fly-through, no collision).
+   const box=(x,y,z,dx,dy,dz,col)=>viewer.entities.add({position:toWorld([x,y,z]),box:{dimensions:new Cesium.Cartesian3(dx,dy,dz),material:col}});
+   for(let i=1;i<=6;i++){const x=Math.sin(i)*12,y=i*30;
+    box(x-2,y,1.5,.3,.3,3,Cesium.Color.ORANGE);box(x+2,y,1.5,.3,.3,3,Cesium.Color.ORANGE);box(x,y,3,4.3,.3,.3,Cesium.Color.ORANGE);}
+   for(let x=-100;x<=100;x+=20)for(let y=-100;y<=240;y+=20)box(x,y,.05,.4,.4,.1,Cesium.Color.WHITE);
+   for(let i=0;i<14;i++)box(i%2?35:-35,i*18,5,2,2,10,Cesium.Color.SLATEGRAY);
+  }
+  reset();agl=0;flying=true;
+  $('menu').classList.add('hide');$('osd').classList.remove('hide');$('touch').classList.toggle('hide',!isTouch);
+  document.activeElement.blur();
+ }catch(e){
+  $('err').textContent='Could not load: '+describe(e)+'. Check the key, and that the 3D Tiles are enabled on your account.';
+ }
+ $('start').disabled=false;$('start').textContent='Fly';
+}
+$('start').onclick=start;
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
